@@ -1591,6 +1591,11 @@ impl Skater {
             self.bail("wiped out with the grab tweaked into the landing", events);
         }
         self.read_wipe_buttons(pad, events);
+        // SK8 PostInput (82DB56B0, before the selection): the trajectory selector's update completes
+        // a pass still pending (the narrower second pass the first one launched).
+        if self.selector.pending() {
+            self.complete_prediction(park, self.air_time);
+        }
         // Skate 3's Logic phase: the state selector picks this tick's state from what the last tick's
         // movement published and this tick's input (SK8 frame.rs: Logic runs before State, the
         // physics). The movement below runs in the state picked; what it publishes waits for the next
@@ -1695,11 +1700,6 @@ impl Skater {
         } else {
             self.ground_frames = 0;
         }
-        // The physical deck as the tick starts (what Skate 3's selector reads: the last tick's).
-        let deck_before = self
-            .rig
-            .as_ref()
-            .map(|r| (r.board.deck().position, r.board.deck().velocity));
         self.step_mode(park, pad, dt, events);
         // A jump off the ground launches the landing prediction on its tick (SK8's ground jump launches
         // the trajectory selector and its batch completes the same tick: an ollie goes from
@@ -1717,19 +1717,6 @@ impl Skater {
         // What the movement has published takes the selector to next tick: the tick's own upkeep
         // follows it (a pop's tick flies the board, a touchdown's rides it).
         let next = self.selects(|_| {});
-        if !flying
-            && matches!(next, State::PhysicsAir | State::KnownAir)
-            && self.plan.is_none()
-            && !self.selector.pending()
-            && let Some((deck, v)) = deck_before
-        {
-            // Rolled off: PhysicsAir launches the selector on its first tick (SK8 air_phase.rs),
-            // from what the last tick published (the board's velocity, +400, and the animated
-            // centre of mass), its flights one step on from there (launch.rs `batch`).
-            self.launch_from = Some((deck - self.normal * DECK_HEIGHT + v * dt, v));
-            self.update_prediction(park, self.air_time);
-            self.launch_from = None;
-        }
         let next_flies = next.category() == 200 || next == State::Nonspecific;
         if next.category() == 100 {
             // The board's up is the ground's under it (what is drawn is the physical deck; Skate 3
@@ -1762,6 +1749,12 @@ impl Skater {
                 // ticks the flight didn't move (plants): the board goes where the flight is.
                 if !self.board_stepped {
                     self.fly_board(park, AirMotion::Follow);
+                } else if let Some(r) = &mut self.rig {
+                    // Rolled off on the board's own ground step: the flight starts from the board as
+                    // that step left it (nothing moved it from outside; SK8's air states take the
+                    // physical board as it is).
+                    r.pos = self.pos;
+                    r.velocity = self.vel;
                 }
             } else {
                 self.rig = None;
@@ -3032,6 +3025,13 @@ impl Skater {
                 self.selector.countdown -= 1;
             }
         }
+        self.complete_prediction(park, now);
+    }
+
+    /// The selector's update (SK8 selector.rs `complete_batch`): a pass completed; a known landing
+    /// becomes the plan KnownAir follows, its start error blended away.
+    fn complete_prediction(&mut self, park: &dyn Terrain, now: f32) {
+        let t = self.tuning;
         if let Some(mut p) = self.selector.update(&t, park) {
             p.adopted = now;
             p.offset = self.pos - p.flight.at(now - p.start);
@@ -3051,7 +3051,19 @@ impl Skater {
             self.in_hand_plant(time, dt, events);
             return;
         }
+        // PhysicsAir's query (SK8 air_phase.rs 82D346C0, `launch` then `update`): on its first tick
+        // after rolling off, from what the last tick published (the physical deck and its velocity,
+        // +400). That tick the board flies on its own; KnownAir follows the landing from the next.
+        let first = now == 0.0 && !self.takeoff.hippy && !self.takeoff.mount;
+        self.launch_from = match &self.rig {
+            Some(r) if first && r.airborne && self.states.current == State::PhysicsAir => {
+                let d = r.board.deck();
+                Some((d.position - self.normal * DECK_HEIGHT, d.velocity))
+            }
+            _ => None,
+        };
         self.update_prediction(park, now);
+        self.launch_from = None;
         if self.takeoff.hippy {
             self.step_hurdle(park);
         }
@@ -3060,8 +3072,14 @@ impl Skater {
         // known landing and the stick let go, the assist turns the body towards the landing direction
         // (or the other way round when that is nearer); without one the stick's spin goes through the
         // assist's path.
+        // The selection is followed in KnownAir (SK8 PhysicsAir reads only the suggested normal): the
+        // tick PhysicsAir's query completes, the board and body still fly on their own.
+        let known = match self.states.current {
+            State::KnownAir => self.plan,
+            _ => None,
+        };
         let stick = self.spin_input();
-        let auto = match &self.plan {
+        let auto = match &known {
             Some(p) => match p.heading {
                 Some(h) if stick == 0.0 && p.grind.is_none() => {
                     let lead = if self.takeoff.fakie {
@@ -3112,7 +3130,7 @@ impl Skater {
 
         // The board's up towards the landing surface: arriving a few ticks before touchdown on a known
         // landing, else a share of the angle a tick (none past a limit).
-        let (to, share) = match &self.plan {
+        let (to, share) = match &known {
             Some(p) => (p.normal, air::align_share(p.remaining(now), dt)),
             None => {
                 let n = self.selector.suggested.unwrap_or(self.normal);
@@ -3161,7 +3179,7 @@ impl Skater {
         }
 
         // A flight steered onto a rail: the grind air assist moves and turns the board towards it.
-        if let Some(target) = self.plan.as_ref().and_then(|p| p.grind) {
+        if let Some(target) = known.as_ref().and_then(|p| p.grind) {
             self.grind_air_assist(park, target, dt);
         }
         let category = Category::Air;
@@ -3174,7 +3192,7 @@ impl Skater {
         // a body flip place the deck off it, `air_board_target`); without one it flies on its own,
         // given the jump's velocity for its first ticks (SK8 `calculate_velocity_from_jump`).
         let from = (self.pos, self.vel);
-        let motion = match &self.plan {
+        let motion = match &known {
             Some(p) => {
                 let assist = self.air_assist.map_or(Vec3::ZERO, |a| a.offset);
                 self.pos = p.target(time, t.traj_error_blend) + assist;
@@ -5772,6 +5790,41 @@ mod tests {
             s.pos,
             s.speed
         );
+    }
+
+    #[test]
+    fn a_roll_off_queries_on_physics_airs_first_tick_and_flies_its_board_as_it_left() {
+        // SK8 air_phase.rs: PhysicsAir launches the trajectory selector on its first tick, from the
+        // physical deck the last tick published, and updates it at once; the board flies on its own
+        // that tick (the drive is angular only), KnownAir follows the landing from the next. The
+        // deck goes on as the ground step left it: nothing puts it back over the rider's point.
+        let park = coping_pipe();
+        let mut s = spawn(&park);
+        place(&mut s, v3(0.0, 4.0, 3.8), Vec3::UP, v3(0.0, 0.0, -1.0));
+        s.speed = 1.4;
+        let mut last = None;
+        for _ in 0..240 {
+            let before = s.rig.as_ref().map(|r| r.board.deck().velocity);
+            let was = s.state();
+            steps(&mut s, &park, &Pad::default(), None, 1);
+            if was.category() == 100 && s.state() == State::PhysicsAir {
+                // The roll-off's first air tick: launched and completed, flown free.
+                assert!(s.plan.is_some(), "a known landing from the first air tick");
+                let (v0, v1) = (
+                    before.unwrap(),
+                    s.rig.as_ref().unwrap().board.deck().velocity,
+                );
+                assert!(
+                    (v1.horizontal() - v0.horizontal()).length() < 0.5,
+                    "the deck flew on: {v0:?} -> {v1:?}"
+                );
+                last = Some(s.state());
+            } else if last.is_some() {
+                assert_eq!(s.state(), State::KnownAir, "followed from the next tick");
+                break;
+            }
+        }
+        assert!(last.is_some(), "rolled off");
     }
 
     #[test]

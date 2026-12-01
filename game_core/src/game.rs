@@ -1227,7 +1227,7 @@ impl Game {
         // The board the next tick's air hook turns the deck to (on the tick's frame): SK8's effective
         // board, the clips' with the physics' error at the take-off blended out (skeleton_air.rs
         // `apply_board`), which is the board drawn in the air.
-        let air = self.skater.is_airborne() && !self.skater.hippie_air();
+        let air = self.skater.flies() && !self.skater.hippie_flies();
         self.skater.anim_board = match (anim_board, deck, self.board_drawn) {
             (Some(_), Some(_), Some(b)) if air && riding => Some(b.rot),
             (Some(b), Some(_), _) => Some(self.roots.animation_to_world.then(&b).rot),
@@ -1323,15 +1323,16 @@ impl Game {
         let to_world = self.roots.animation_to_world;
         let s = &self.skater;
         let animated = to_world.then(anim_board);
-        // Touched down this tick: the board is on its wheels (the rider turned to it) though the air
-        // state is selected away only next tick, so it is drawn as the ground's.
-        let landed = s.is_airborne() && s.next_state().category() == 100;
+        // The board as this tick's movement left it (a pop's or a touchdown's tick flies or rides it,
+        // though the state is selected only next tick).
+        let next = s.next_state();
+        let flies = s.flies();
         // A hippie jump's board rolls on the ground on its own physics (Skate 3's LandingOnDeck).
-        let physical = (s.hippie_air() && !landed)
-            || ((s.rolling() || s.grinding() || landed)
+        let physical = s.hippie_flies()
+            || ((next.category() == 100 || next.is_grind())
                 && s.state() != crate::skater::State::GroundAnimation
                 && s.possession.hold == crate::skater::possession::Hold::Underfoot);
-        let air = s.is_airborne() && !s.hippie_air() && !landed;
+        let air = flies && !s.hippie_flies();
         let st = &mut self.board_state;
         // The deck's wobble: on a landing and a take-off.
         if ran > 0 && air != st.air {
@@ -1364,7 +1365,7 @@ impl Game {
         }
         // SK8: PhysicsAir blends the board in slowly, KnownAir and GroundAnimation fast.
         let fast = if air {
-            s.state() == crate::skater::State::KnownAir
+            next == crate::skater::State::KnownAir
         } else {
             s.state() == crate::skater::State::GroundAnimation
         };

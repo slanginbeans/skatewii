@@ -123,6 +123,18 @@ impl Skater {
         self.selects(|_| {})
     }
 
+    /// The board in the air as this tick's movement left it (the state the next selection picks
+    /// flies: a pop's tick, not a touchdown's).
+    pub fn flies(&self) -> bool {
+        let next = self.next_state();
+        next.category() == 200 || next == State::Nonspecific
+    }
+
+    /// A hippie jump in the air as this tick's movement left it.
+    pub fn hippie_flies(&self) -> bool {
+        self.flies() && self.takeoff.hippy
+    }
+
     /// Seconds in the current state.
     pub fn state_time(&self) -> f32 {
         self.states.time
