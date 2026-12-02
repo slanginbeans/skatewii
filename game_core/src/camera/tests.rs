@@ -148,6 +148,8 @@ fn plan(s: &Skater, vy: f32, vz: f32) -> Plan {
             normal: Vec3::UP,
             surface: 0,
         },
+        com: s.pos,
+        com_vel: v3(0.0, vy, vz),
         normal: Vec3::UP,
         heading: None,
         index: 0,

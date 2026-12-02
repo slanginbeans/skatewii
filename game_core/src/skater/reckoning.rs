@@ -245,6 +245,20 @@ impl Reckoning {
         normalize_or(self.ground_normal.cross(self.heading), self.right)
     }
 
+    /// The air's landing normal through the ground normal's filter (SK8 air/reckoning `update`: its
+    /// `ground_filter.update(GroundNormalSmoothing, landing_normal)`, the same filter the ground's
+    /// normal runs through, carried on from the take-off): what the air's up turns towards.
+    pub fn air_ground_normal(&mut self, t: &ReckoningTuning, landing: Vec3) -> Vec3 {
+        let n = normalize_or(
+            self.ground_filter
+                .filter(t.ground_normal_smoothing, landing),
+            self.ground_normal,
+        );
+        self.ground_filter.current = n;
+        self.ground_normal = n;
+        n
+    }
+
     /// One ground tick (SK8 `GroundOrientation::update`, then the frames' transform and dynamic lean).
     pub fn update(&mut self, t: &ReckoningTuning, i: ReckoningInput) {
         let com = normalize_or(i.com_to_deck, Vec3::ZERO);

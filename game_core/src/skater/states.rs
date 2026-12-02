@@ -345,6 +345,11 @@ impl Skater {
         if !next.is_grind() && current.is_grind() {
             self.grind = None;
         }
+        if next == State::KnownAir {
+            self.enter_known_air();
+        } else {
+            self.known_follow = None;
+        }
     }
 
     /// The board leaves the ground this tick (a jump off it): publishes the jump.

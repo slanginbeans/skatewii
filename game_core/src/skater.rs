@@ -817,6 +817,10 @@ pub struct Skater {
     /// moved last tick (m/s).
     pub air_lift: f32,
     air_lift_rate: f32,
+    /// KnownAir's follow of the centre of mass's flight (SK8 known/trajectory.rs
+    /// `trajectory_index_216`, `trajectory_follow_offset_144`): the tick along it, and the animated
+    /// centre of mass's offset from it on entering (blended away); `None` until KnownAir is entered.
+    pub(crate) known_follow: Option<(i32, Vec3)>,
     /// Off the board (the off-board states): the walker.
     pub biped: Biped,
     /// Climbing ledges on foot (SK8's own extension: `climb`).
@@ -1219,6 +1223,7 @@ impl Skater {
             air_com: None,
             air_lift: 0.0,
             air_lift_rate: 0.0,
+            known_follow: None,
             wallride: None,
             checkpoints: Checkpoints::default(),
             riding_ticks: 0,
@@ -2937,14 +2942,14 @@ impl Skater {
             return;
         }
         let t = self.tuning;
-        let com = self.pos + self.normal * self.com_height();
+        let (com, vel) = (self.pos + self.normal * self.com_height(), self.vel);
         let (landing_normal, landing_time) = match &self.plan {
             Some(p) => (p.normal, self.landing_in(p, now)),
             None => (Vec3::UP, 1.0),
         };
         let frame = plant::Frame {
             com,
-            vel: self.vel,
+            vel,
             gravity: t.gravity,
             up: self.normal,
             landing_normal,
@@ -2957,9 +2962,7 @@ impl Skater {
             return;
         }
         let m = self.footplant;
-        self.air_plant = Some(AirPlant::start(
-            &t.plant, com, self.vel, m.contact, m.normal,
-        ));
+        self.air_plant = Some(AirPlant::start(&t.plant, com, vel, m.contact, m.normal));
         self.footplanted = Some(match self.graph.grab_name {
             Some(n) if n.ends_with("footplant") => n,
             _ => plant::footplant_name(true, true),
@@ -3022,6 +3025,7 @@ impl Skater {
                         lift: self.air_com.map_or(0.0, |c0| (c0 - t.air_com_min).max(0.0)),
                         // SK8 launch.rs `batch`: from the animated centre of mass (its skeleton's,
                         // over the physical deck).
+                        com: self.animated_com(),
                         sphere: air::sphere_offset(
                             &t,
                             self.reckoning.up.normalize_or(Vec3::UP),
@@ -3049,6 +3053,55 @@ impl Skater {
             p.offset = self.pos - p.flight.at(now - p.start);
             self.plan = Some(p);
         }
+    }
+
+    /// SK8 KnownAir enter (82D352D0, `selector_closest_trajectory_point`): the tick along the centre
+    /// of mass's flight closest to the animated centre of mass now, and its offset from there.
+    pub(crate) fn enter_known_air(&mut self) {
+        let Some(p) = &self.plan else {
+            self.known_follow = None;
+            return;
+        };
+        // (From the deck, which the legs may hold off the flight's point in PhysicsAir.)
+        let com = self.pos + self.animated_com() + Vec3::UP * self.air_lift;
+        let mut best = f32::MAX;
+        let mut found = (0, Vec3::ZERO);
+        for i in 0..100 {
+            let d = com - p.com_at(i as f32 * crate::physics::STEP);
+            let squared = d.dot(d);
+            if squared > best {
+                found = (i - 1, found.1);
+                self.known_follow = Some(found);
+                return;
+            }
+            best = squared;
+            found.1 = d;
+        }
+        self.known_follow = Some((0, Vec3::ZERO));
+    }
+
+    /// Where KnownAir puts the board's point this tick (SK8 known/trajectory.rs
+    /// `update_trajectory_follow` and skeleton_air_frames.rs `update_known_air_roots`): the next tick
+    /// along the centre of mass's flight, the entry's offset blended away over
+    /// `TrajErrorBlendAwayTime`, is where the animated centre of mass goes; the board is where the
+    /// animation holds it from there, turned with the rider's frame.
+    fn known_air_target(&mut self, p: &air::Plan) -> Vec3 {
+        if self.known_follow.is_none() {
+            self.enter_known_air();
+        }
+        let (index, offset) = self.known_follow.unwrap_or((0, Vec3::ZERO));
+        let index = index + 1;
+        self.known_follow = Some((index, offset));
+        let blend_time = self.tuning.traj_error_blend;
+        // SK8's time in KnownAir before this tick's (the state's timer counts this one).
+        let time = (self.states.time - crate::physics::STEP).max(0.0);
+        let blend = if blend_time > 0.0 {
+            ((blend_time - time) / blend_time).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let com = p.com_at(index as f32 * crate::physics::STEP) + offset * blend;
+        com - self.animated_com()
     }
 
     fn fly(&mut self, park: &dyn Terrain, pad: &Pad, time: f32, dt: f32, events: &mut Vec<Event>) {
@@ -3155,6 +3208,7 @@ impl Skater {
                 (n, share)
             }
         };
+        let to = self.reckoning.air_ground_normal(&t.reckoning, to);
         let max = t.air_up_max_delta.eval(air::COM_TO_DECK);
         let up = air::tilt_towards(self.normal, to, share, max);
         self.fwd = tangent(self.fwd, up);
@@ -3171,10 +3225,11 @@ impl Skater {
         self.update_deck_adjust(pad);
         // The legs: the board follows the animated centre of mass's height over it, as fast as the
         // rider's body follows its animation (SK8's physical rider; measured, 0.15 of the gap a tick).
-        if self.takeoff.hippy || self.takeoff.mount {
+        if self.takeoff.hippy || self.takeoff.mount || known.is_some() {
             // A hippie jump or getting on in the air: the rider is off the board above it while it rolls
             // on along the ground (Skate 3's LandingOnDeck). He lands when he comes back down onto it,
-            // not when the board his clips' legs leave behind touches the ground.
+            // not when the board his clips' legs leave behind touches the ground. In KnownAir the board
+            // is where the animation holds it from the centre of mass's flight (below).
             self.air_lift = 0.0;
             self.air_lift_rate = 0.0;
         } else if let (Some(c0), Some(d)) = (self.air_com, self.body_com) {
@@ -3207,7 +3262,7 @@ impl Skater {
         let motion = match &known {
             Some(p) => {
                 let assist = self.air_assist.map_or(Vec3::ZERO, |a| a.offset);
-                self.pos = p.target(time, t.traj_error_blend) + assist;
+                self.pos = self.known_air_target(p) + assist;
                 self.vel = (self.pos - from.0) * (1.0 / dt.max(1e-4));
                 AirMotion::Follow
             }
@@ -4597,15 +4652,16 @@ mod tests {
         let mut follows = true;
         // The air's ticks, to the touchdown's (after which the selection takes it onto the ground).
         while takes_off(&s) && ticks < 120 {
-            let before = s
-                .plan
-                .map(|p| p.target(s.air_time + DT, s.tuning.traj_error_blend));
             ev.extend(steps(&mut s, &park, &Pad::default(), None, 1));
             ticks += 1;
-            // The board is where the trajectory puts it (the deck over the flight's point).
-            if let (Some(p), true) = (before, takes_off(&s)) {
+            // The board is where the trajectory puts it: the centre of mass on its flight (SK8
+            // `com_trajectory`, at KnownAir's tick along it; the entry's offset blended away), the
+            // deck where the rider holds it from there.
+            if let (Some(p), Some((i, off)), true) = (s.plan, s.known_follow, takes_off(&s)) {
                 let d = s.rig.as_ref().unwrap().board.deck().position - s.deck();
-                follows &= d.length() < 0.01 && (s.pos - p).length() < 0.01;
+                let com = s.pos + s.animated_com();
+                let on = (com - p.com_at(i as f32 * crate::physics::STEP)).length();
+                follows &= d.length() < 0.01 && on < off.length() + 0.01;
             }
         }
         assert!(follows, "the board follows the known air");

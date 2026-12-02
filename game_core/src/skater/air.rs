@@ -271,6 +271,13 @@ pub struct Plan {
     /// The board's offset from the flight when it was adopted (blended away).
     pub offset: Vec3,
     pub contact: Contact,
+    /// The centre of mass's flight (SK8 selector.rs `com_trajectory`, what KnownAir carries the
+    /// animated centre of mass along): its point at the flight's start (the animated centre of mass
+    /// at the launch) and its velocity there (the flight's, nudged by no more than
+    /// `MaxTrajectoryAdjust` to come down `LandingComScalarVsSlope` of the launch's displacement
+    /// over the swept sphere's centre along the landing normal).
+    pub com: Vec3,
+    pub com_vel: Vec3,
     /// The surface the board aligns to on landing.
     pub normal: Vec3,
     /// The travel direction along it at the landing (unit), when fast enough to steer the spin by.
@@ -286,6 +293,12 @@ impl Plan {
     /// Seconds left to the landing at air time `now`.
     pub fn remaining(&self, now: f32) -> f32 {
         self.contact.time - (now - self.start)
+    }
+
+    /// The centre of mass's flight `time` seconds after the flight's start (SK8 KnownAir
+    /// `UpdateTrajectoryFollow`'s `com_trajectory` position).
+    pub fn com_at(&self, time: f32) -> Vec3 {
+        self.com + self.com_vel * time - Vec3::UP * (0.5 * self.flight.gravity * time * time)
     }
 
     /// Where the board should be at air time `now`.
@@ -321,6 +334,7 @@ pub struct Selector {
     /// How far the legs are expected to hold the deck over the flight's path (m) when it meets a rail.
     lift: f32,
     sphere: Vec3,
+    com: Vec3,
     /// One flight, not the cone ([`Launch::cone`]).
     single: bool,
     /// Ticks until the next query while no landing is known.
@@ -350,6 +364,9 @@ pub struct Launch {
     /// From the flight's point to the swept sphere's centre (SK8 launch.rs `batch`: the query's
     /// origin, `TrajectoryDisplacement` under the rider's centre of mass).
     pub sphere: Vec3,
+    /// From the flight's point to the animated centre of mass (SK8 launch info's
+    /// `animation_com_position`), which the centre of mass's flight starts from.
+    pub com: Vec3,
     /// The cone of candidates round the launch velocity; else that flight alone (SK8 launch info's
     /// `trajectory_count`: 7 after more than six ticks on the ground, else 1).
     pub cone: bool,
@@ -371,6 +388,7 @@ impl Selector {
         self.grind = l.grind;
         self.lift = l.lift;
         self.sphere = l.sphere;
+        self.com = l.com;
         self.single = !l.cone;
         let h = l.vel.horizontal();
         self.heading = h.normalize_or(Vec3::ZERO);
@@ -452,12 +470,34 @@ impl Selector {
         let v = best.flight.vel_at(before);
         let along = v - best.normal * v.dot(best.normal);
         let heading = (along.length() >= t.min_heading_vel).then(|| along.normalize_or(Vec3::ZERO));
+        // SK8 selector.rs `com_trajectory`: the query's flight (from a tick of its velocity on from
+        // the sphere's centre) carried to the animated centre of mass, its velocity nudged over the
+        // contact's frames (launch.rs `adjust_trajectory`) so the centre of mass comes down over the
+        // landing at `LandingComScalarVsSlope` of the launch's displacement along its normal.
+        let query = self.origin + self.sphere + best.flight.vel * STEP;
+        let com = self.origin + self.com;
+        let delta = com - query;
+        let height =
+            (self.com - self.sphere).length() * t.traj_landing_com_vs_slope.eval(best.normal.y);
+        let frames = contact_frame(contact.time);
+        let mut com_vel = best.flight.vel;
+        if frames > 0 {
+            let dv = (best.normal * height - delta) * (1.0 / (frames as f32 * STEP));
+            let max = t.traj_max_adjust;
+            com_vel += if dv.dot(dv) > max * max {
+                dv * (max / dv.length())
+            } else {
+                dv
+            };
+        }
         let plan = Plan {
             flight: best.flight,
             start: self.start,
             adopted: self.start,
             offset: Vec3::ZERO,
             contact,
+            com,
+            com_vel,
             normal: best.normal,
             heading,
             index,
@@ -1256,6 +1296,7 @@ mod tests {
                 lean: 0.0,
                 grind: false,
                 sphere: v3(0.0, 0.3, 0.0),
+                com: v3(0.0, 0.3, 0.0),
                 cone: false,
             },
         );
@@ -1309,6 +1350,7 @@ mod tests {
             grind: false,
             lift: 0.0,
             sphere: Vec3::ZERO,
+            com: Vec3::ZERO,
             cone,
         };
         let mut s = Selector::default();

@@ -440,6 +440,9 @@ pub struct Tuning {
     /// Most a candidate is nudged (m/s), and how long (s) the start error takes to blend away.
     pub traj_max_adjust: f32,
     pub traj_error_blend: f32,
+    /// The landing centre of mass's height over the swept sphere's centre, as a share of the launch's
+    /// displacement, against the landing normal's height (SK8 selector.rs `com_trajectory`).
+    pub traj_landing_com_vs_slope: Curve,
     /// Wallride candidates: probe distance off the wall, least height over the floor, score per metre,
     /// the slope from launch to wall that still counts, and the upward nudge against height.
     pub traj_wall_test_dist: f32,
@@ -1000,6 +1003,7 @@ pub const PATHS: &[&str] = &[
     "physics_trajectory/default/MinNormalDeltaForSecondPass",
     "physics_trajectory/default/MaxTrajectoryAdjust",
     "physics_airstates/default/TrajErrorBlendAwayTime",
+    "physics_trajectory/default/LandingComScalarVsSlope",
     "physics_trajectory/default/WallRideTestDist",
     "physics_trajectory/default/WallRideMinHeightFromGround",
     "physics_trajectory/default/ScoreWallrideHeight",
@@ -1508,6 +1512,16 @@ impl Tuning {
         traj_second_pass_delta: 0.12,
         traj_max_adjust: 1.0,
         traj_error_blend: 0.25,
+        traj_landing_com_vs_slope: Curve::new(&[
+            (-1.0, 0.9428571),
+            (-0.4299674, 0.7928572),
+            (-0.257329, 0.7035714),
+            (0.0, 0.4535714),
+            (0.0586319, 0.8678572),
+            (0.1140065, 0.95),
+            (0.247557, 1.0),
+            (1.0, 1.0),
+        ]),
         traj_wall_test_dist: 0.06,
         traj_wall_min_height: 0.5,
         traj_wall_score: 400.0,
@@ -1867,6 +1881,9 @@ impl Tuning {
             }
             "physics_trajectory/default/MaxTrajectoryAdjust" => scalar!(self.traj_max_adjust),
             "physics_airstates/default/TrajErrorBlendAwayTime" => scalar!(self.traj_error_blend),
+            "physics_trajectory/default/LandingComScalarVsSlope" => {
+                curve!(self.traj_landing_com_vs_slope)
+            }
             "physics_trajectory/default/WallRideTestDist" => scalar!(self.traj_wall_test_dist),
             "physics_trajectory/default/WallRideMinHeightFromGround" => {
                 scalar!(self.traj_wall_min_height)
