@@ -1168,6 +1168,63 @@ mod tests {
         }
     }
 
+    /// SK8 `condition_is_off_ground` runs whenever no wheel carries load, not only when no wheel
+    /// contact is within reach: a board whose wheels have all passed a ledge's edge, its back wheels
+    /// still by the edge but unloaded, leaves at once when the wheel lines (straight down past the
+    /// edge) find nothing within reach, as the drop-in's board leaves over the coping.
+    #[test]
+    fn a_board_with_its_unloaded_wheels_by_an_edge_leaves_when_the_wheel_lines_miss() {
+        let park = Park {
+            shapes: alloc::vec![crate::park::Shape::Block {
+                min: v3(-2.0, 0.0, -6.0),
+                max: v3(2.0, 1.0, 0.0),
+                rgba: 0,
+            }],
+            half_size: 50.0,
+            wall_height: 2.0,
+            spawn: v3(0.0, 1.0, -3.0),
+            spawn_yaw: 0.0,
+            rails: Vec::new(),
+        };
+        let mut s = Skater::spawn(&park);
+        s.since_spawn = 10.0;
+        s.put_at(&park, v3(0.0, 1.0, -1.0), 0.0, 1.0);
+        s.sync_rig(&park);
+        // Slid out over the edge: the back wheels' centres just past it, their spheres clear of its
+        // corner by millimetres (within the contacts' reach, unloaded).
+        let r = s.rig.as_mut().unwrap();
+        let back = r.board.parts[..4]
+            .iter()
+            .map(|w| w.position.z)
+            .fold(f32::MAX, f32::min);
+        let shift = v3(0.0, 0.0, pb::WHEEL_RADIUS - 0.011 - back);
+        let d = *r.board.deck();
+        r.board
+            .place(d.position + shift, &d.axes, v3(0.0, 0.0, 1.0), Vec3::ZERO);
+        s.pos += shift;
+        s.mark_rig();
+        let mut ev = Vec::new();
+        s.step(
+            &park,
+            &crate::input::Pad::default(),
+            &crate::flick::FlickOut::default(),
+            1.0 / 60.0,
+            &mut ev,
+        );
+        let wheels = s.rig.as_ref().unwrap().board.wheels;
+        assert!(wheels.iter().any(|w| w.is_some()), "{wheels:?}");
+        assert!(wheels.iter().flatten().all(|w| w.load <= 0.0), "{wheels:?}");
+        // The off-ground test found the wheel lines' gap beyond NaturalAirMaxDist: the selection
+        // takes it into the air (the old test, run only with no contact within reach, kept it on
+        // the ground).
+        assert!(
+            s.states.facts.gap > s.tuning.natural_air_max_dist,
+            "{:?}",
+            s.states.facts
+        );
+        assert_eq!(s.selects(|_| {}).category(), 200, "{wheels:?}");
+    }
+
     /// SK8 `SkeletonRootFrames::update`: the body's animated pose stands on the rider's axes (the
     /// reckoning's up) at the predicted deck, whatever the physical deck's pitch.
     #[test]
