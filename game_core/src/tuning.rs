@@ -1506,7 +1506,7 @@ impl Tuning {
         traj_min_valid_time: 0.22,
         traj_min_after_apex: 0.12,
         traj_second_pass_delta: 0.12,
-        traj_max_adjust: 1.2,
+        traj_max_adjust: 1.0,
         traj_error_blend: 0.25,
         traj_wall_test_dist: 0.06,
         traj_wall_min_height: 0.5,

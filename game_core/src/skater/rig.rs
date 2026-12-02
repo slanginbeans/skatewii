@@ -925,6 +925,10 @@ impl Skater {
         }
         if down.is_empty() {
             self.vn = v.dot(nn);
+        } else {
+            self.vn = 0.0;
+        }
+        if loaded == 0 {
             // Skate 3's off-ground test (SK8 player/selector/conditions.rs `condition_is_off_ground`,
             // TU3 0x82D8BD50, fed by player_state/selection.rs): the nearest surface along the four
             // wheel lines (board_ground.rs, 0.2 m down the reckoning's up from each wheel) further
@@ -945,8 +949,6 @@ impl Skater {
                 self.leave_ground(deck.velocity, false, events);
                 return;
             }
-        } else {
-            self.vn = 0.0;
         }
         self.mark_rig();
         // A foot on the ground or the pump's force resets the speed model: it starts again from the

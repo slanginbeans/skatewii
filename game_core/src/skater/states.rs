@@ -231,7 +231,7 @@ impl Skater {
         }
         let grind = f.grind.or(self.grind.as_ref().map(|g| g.family as u32));
         let trajectory = match &self.plan {
-            Some(p) => p.remaining(self.air_time),
+            Some(p) => self.landing_in(p, self.air_time),
             None => -1.0,
         };
         let t = &self.tuning;

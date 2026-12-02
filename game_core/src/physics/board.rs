@@ -902,6 +902,10 @@ pub struct Board {
     pub truck_contact: bool,
     /// Their contacts' load-weighted normal (up when none).
     pub body_normal: Vec3,
+    /// The loaded wheels' normal, kept from the last step any wheel touched (SK8 board_ground.rs
+    /// `wheel_normal`, published as Processed464: a board touching only with its deck or trucks
+    /// keeps the last one).
+    pub wheel_normal: Vec3,
     /// The trucks' or deck's hardest contact with something across the board's up (a wall) in the
     /// last step: its normal and load (N).
     pub wall: Option<(Vec3, f32)>,
@@ -923,6 +927,7 @@ impl Board {
             deck_contact: false,
             truck_contact: false,
             body_normal: Vec3::UP,
+            wheel_normal: Vec3::UP,
             wall: None,
         };
         b.place(deck, axes, Vec3::ZERO, Vec3::ZERO);
@@ -1219,6 +1224,15 @@ impl Board {
                 }
             })
         });
+        let loaded = self
+            .wheels
+            .iter()
+            .flatten()
+            .filter(|w| w.load > 0.0)
+            .fold(Vec3::ZERO, |a, w| a + w.normal);
+        if loaded.dot(loaded) > 1e-6 {
+            self.wheel_normal = loaded.normalize_or(self.wheel_normal);
+        }
     }
 
     /// Lifts the board out of the terrain along its up by its wheels' deepest penetration (put down by
@@ -1454,6 +1468,42 @@ pub(crate) mod tests {
         }
         // Standing, it doesn't turn (SK8's holds still).
         assert!(yaw(&b).abs() < 1e-3, "{}", yaw(&b));
+    }
+
+    /// A plane rising along -z (normal tilted towards +z).
+    struct Slope;
+    impl Terrain for Slope {
+        fn ground(&self, _x: f32, z: f32, _max: f32) -> Surface {
+            Surface {
+                height: -0.2 * z,
+                normal: v3(0.0, 1.0, 0.2).normalize_or(Vec3::UP),
+            }
+        }
+        fn spawn(&self) -> (Vec3, f32) {
+            (Vec3::ZERO, 0.0)
+        }
+    }
+
+    #[test]
+    fn the_wheels_normal_is_kept_while_no_wheel_touches() {
+        // SK8 board_ground.rs `wheel_normal` (Processed464): the loaded wheels' normal, kept from
+        // the last step any wheel touched.
+        let n = v3(0.0, 1.0, 0.2).normalize_or(Vec3::UP);
+        let right = v3(1.0, 0.0, 0.0);
+        let axes = Mat3::from_cols(right, n, right.cross(n));
+        let mut b = Board::new(n * (DECK_HEIGHT + 0.005), &axes);
+        assert_eq!(b.wheel_normal, Vec3::UP);
+        for _ in 0..10 {
+            b.step(&Slope, &input(0.0));
+        }
+        assert!(b.wheels_down() > 0);
+        assert!(b.wheel_normal.dot(n) > 0.999, "{:?}", b.wheel_normal);
+        // Lifted clear of it: no wheel touches, the normal stays.
+        let high = b.deck().position + Vec3::UP;
+        b.place(high, &axes, Vec3::ZERO, Vec3::ZERO);
+        b.step(&Slope, &input(0.0));
+        assert_eq!(b.wheels_down(), 0);
+        assert!(b.wheel_normal.dot(n) > 0.999, "{:?}", b.wheel_normal);
     }
 
     /// Host cost of one board step (run with `--ignored --nocapture` in release).

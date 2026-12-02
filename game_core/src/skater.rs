@@ -1334,10 +1334,22 @@ impl Skater {
         }
     }
 
+    /// Seconds until the known landing (SK8 known/output.rs `time_until_collision_184`): in
+    /// KnownAir, the selected prediction's contact time less the time in the state (it counts from
+    /// the query's start, the state's time from entering KnownAir, as Skate 3 has them); otherwise
+    /// the flight's.
+    pub(crate) fn landing_in(&self, p: &air::Plan, now: f32) -> f32 {
+        if self.states.current == State::KnownAir {
+            p.contact.time - self.states.time
+        } else {
+            p.remaining(now)
+        }
+    }
+
     /// Seconds until the board lands: the known landing's, else straight down onto the ground below.
     pub fn time_to_land(&self, park: &dyn Terrain) -> f32 {
         if let (true, Some(p)) = (self.is_airborne(), &self.plan) {
-            return p.remaining(self.air_time).max(0.0);
+            return self.landing_in(p, self.air_time).max(0.0);
         }
         let h = park
             .ground(self.pos.x, self.pos.z, self.pos.y + STEP)
@@ -2927,7 +2939,7 @@ impl Skater {
         let t = self.tuning;
         let com = self.pos + self.normal * self.com_height();
         let (landing_normal, landing_time) = match &self.plan {
-            Some(p) => (p.normal, p.remaining(now)),
+            Some(p) => (p.normal, self.landing_in(p, now)),
             None => (Vec3::UP, 1.0),
         };
         let frame = plant::Frame {
@@ -3087,7 +3099,7 @@ impl Skater {
                     } else {
                         self.fwd
                     };
-                    let left = p.remaining(now);
+                    let left = self.landing_in(p, now);
                     air::auto_spin(
                         &t,
                         lead,
@@ -3131,7 +3143,7 @@ impl Skater {
         // The board's up towards the landing surface: arriving a few ticks before touchdown on a known
         // landing, else a share of the angle a tick (none past a limit).
         let (to, share) = match &known {
-            Some(p) => (p.normal, air::align_share(p.remaining(now), dt)),
+            Some(p) => (p.normal, air::align_share(self.landing_in(p, now), dt)),
             None => {
                 let n = self.selector.suggested.unwrap_or(self.normal);
                 let angle = libm::acosf(self.normal.dot(n).clamp(-1.0, 1.0));
@@ -3281,9 +3293,15 @@ impl Skater {
                 let surface = park
                     .raycast(point + n * 0.05, -n, 0.1)
                     .map_or(0, |h| h.surface);
+                // Coming down on the deck or a truck alone, the ground's normal is the one the
+                // wheels left (SK8's Processed464, board_ground.rs `wheel_normal`).
+                let mut n = n;
                 if let Some(r) = &self.rig {
                     let d = r.board.deck();
                     self.pos = d.position - d.axes.cols[1] * DECK_HEIGHT;
+                    if wheels == 0 {
+                        n = r.board.wheel_normal;
+                    }
                 }
                 self.vel = incoming;
                 self.land(n, surface, time, events);
@@ -3919,17 +3937,28 @@ impl Skater {
         // PhysicsAir's exit keeps the board's.
         // KnownAir restores the followed flight's velocity there (its `trajectory_index` ticks
         // in), not the board's: the board's own velocity keeps only its speed into the surface.
-        let (scale, source) = if let Some(p) = &self.plan {
+        // Along the wheels' normal (SK8's Processed464, kept from the last wheels down: a board
+        // coming down on its deck or a truck keeps the one it left the ground with), its speed along
+        // that normal the board's own.
+        let wn = self
+            .rig
+            .as_ref()
+            .filter(|r| r.airborne)
+            .map_or(n, |r| r.board.wheel_normal);
+        let restored = self.plan.as_ref().map(|p| {
             let sample = (air_time - p.start).max(1.0 / 60.0);
             let v = p.flight.vel_at(sample);
-            let v = v - n * v.dot(n);
-            let downhill = n.cross(n.cross(Vec3::UP)).normalize_or(Vec3::ZERO);
+            let v = v - wn * v.dot(wn);
+            let downhill = wn.cross(wn.cross(Vec3::UP)).normalize_or(Vec3::ZERO);
             let w = downhill.dot(v.normalize_or(Vec3::ZERO)).clamp(0.0, 1.0);
-            ((t.landing_speed_vs_ny.eval(n.y) - 1.0) * w + 1.0, v)
-        } else {
-            (1.0, vt)
-        };
-        let along = source * scale;
+            let scale = (t.landing_speed_vs_ny.eval(wn.y) - 1.0) * w + 1.0;
+            let board = self
+                .rig
+                .as_ref()
+                .map_or(self.vel, |r| r.board.deck().velocity);
+            v * scale + wn * board.dot(wn)
+        });
+        let along = restored.map_or(vt, |v| v - n * v.dot(n));
         self.contact_n = n;
         self.fwd = axis;
         self.set_ground_velocity(along);
@@ -3943,9 +3972,10 @@ impl Skater {
         // the ground ride takes over from it.
         let ground = self.ground_velocity();
         if let Some(r) = self.rig.as_mut().filter(|r| r.airborne) {
-            let keep = n * r.board.deck().velocity.dot(n);
+            let into = restored.unwrap_or(r.board.deck().velocity).dot(n);
+            let v = ground + n * into;
             for p in &mut r.board.parts {
-                p.velocity = ground + keep;
+                p.velocity = v;
             }
         }
         let quality = landing::classify(&t, along, self.fwd, n, spin);
@@ -6424,14 +6454,33 @@ mod tests {
     }
 
     #[test]
+    fn known_airs_landing_counts_from_entering_the_state() {
+        // SK8 known/output.rs `time_until_collision_184`: the prediction's contact time less the
+        // time in KnownAir (the query's time runs from its launch, a tick or more before).
+        let park = drop_off(100.0);
+        let (_, _, plan) = ollie_over(&park);
+        let mut p = plan.expect("a known landing");
+        p.start = 0.0;
+        p.contact.time = 0.75;
+        let mut s = spawn(&park);
+        s.force_state(State::PhysicsAir);
+        s.states.time = 0.2;
+        assert!((s.landing_in(&p, 0.1) - 0.65).abs() < 1e-6);
+        s.force_state(State::KnownAir);
+        s.states.time = 0.05;
+        assert!((s.landing_in(&p, 0.1) - 0.70).abs() < 1e-6);
+    }
+
+    #[test]
     fn the_flight_assist_reaches_a_near_miss_bank_and_no_further() {
         // Over flat ground the launch velocity itself is the flight (the middle candidate wins).
         let (flat, n, plan) = ollie_over(&drop_off(100.0));
         assert!(n.y > 0.99 && plan.is_some_and(|p| p.index == 0), "{plan:?}");
         assert!(flat.x.abs() < 0.01);
         // A bank dropping away just beside the landing: the flight is nudged onto it (SK8's query
-        // finds the middle flight's touch on the flat's edge, a few centimetres from the bank).
-        let (at, n, plan) = ollie_over(&drop_off(0.05));
+        // finds the middle flight's touch on the flat's edge, a few centimetres from the bank; the
+        // queries start a tick of their velocity on, as SK8's batch has them).
+        let (at, n, plan) = ollie_over(&drop_off(0.12));
         assert!(at.x > 0.2 && n.y < 0.95, "landed at {at:?} on {n:?}");
         assert!(plan.is_some_and(|p| p.index != 0), "{plan:?}");
         // Too far for the cone: it lands on the flat as it would have.

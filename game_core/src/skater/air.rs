@@ -413,7 +413,9 @@ impl Selector {
         }
         // SK8 query.rs `query_trajectory`: each flight is followed in chords that lengthen from its
         // start to its end (their error against the parabola `TrajectoryMaxErrorStart`/`End` radii),
-        // a sphere of `TrajectoryRadius` swept along them from the batch's origin.
+        // a sphere of `TrajectoryRadius` swept along them from the batch's origin. (SK8 launch.rs
+        // `batch`: each query starts a tick of its velocity on from the origin, gravity not yet
+        // applied; its times count from there.)
         let r = t.traj_radius.max(0.01);
         let (lift, max_time) = (self.sphere, self.max_time);
         let mut near = alloc::vec::Vec::new();
@@ -421,7 +423,8 @@ impl Selector {
             if c.done {
                 continue;
             }
-            let (contact, chords) = follow(t, park, &c.flight, lift, r, max_time, &mut near);
+            let ahead = lift + c.flight.vel * STEP;
+            let (contact, chords) = follow(t, park, &c.flight, ahead, r, max_time, &mut near);
             self.rays += chords;
             c.contact = contact;
             c.done = true;
@@ -1229,6 +1232,66 @@ mod tests {
         // The landing normal averages the faces round the touch (both of the floor's: up).
         let n = averaged_normal(&park, point, r, v3(0.0, -3.0, 1.0), &mut near).unwrap();
         assert!(n.y > 0.999, "{n:?}");
+    }
+
+    #[test]
+    fn the_query_starts_a_tick_of_its_velocity_on() {
+        // SK8 launch.rs `batch`: each request starts at the origin plus a tick of its velocity,
+        // gravity not yet applied, and its contact time counts from there. A flight up at 2 m/s and
+        // along at 2 m/s, the sphere's centre 0.3 m over the point 1 m up: the centre comes down to
+        // the radius (0.2 m) over the floor when 1.3 + 2 (t + 1/60) - 4.9 t^2 = 0.2, where the
+        // flight is at z = 2 (t + 1/60) = 1.486 (1.440 from the origin itself).
+        let t = Tuning::BUILT_IN;
+        let park = floor();
+        let mut s = Selector::default();
+        s.launch(
+            &t,
+            Launch {
+                time: 0.0,
+                pos: v3(0.0, 1.0, 0.0),
+                vel: v3(0.0, 2.0, 2.0),
+                ground: Vec3::UP,
+                on_vert: false,
+                lift: 0.0,
+                lean: 0.0,
+                grind: false,
+                sphere: v3(0.0, 0.3, 0.0),
+                cone: false,
+            },
+        );
+        let plan = s.update(&t, &park).expect("a known landing");
+        let flight = Flight {
+            pos: v3(0.0, 1.0, 0.0),
+            vel: v3(0.0, 2.0, 2.0),
+            gravity: t.gravity,
+        };
+        let max = max_time(flight.vel, &t);
+        let mut near = alloc::vec::Vec::new();
+        let ahead = follow(
+            &t,
+            &park,
+            &flight,
+            v3(0.0, 0.3, 0.0) + flight.vel * STEP,
+            0.2,
+            max,
+            &mut near,
+        )
+        .0
+        .unwrap();
+        let from_origin = follow(&t, &park, &flight, v3(0.0, 0.3, 0.0), 0.2, max, &mut near)
+            .0
+            .unwrap();
+        assert_eq!(plan.contact, ahead);
+        assert!(
+            ahead.point.z - from_origin.point.z > 0.03,
+            "{ahead:?} {from_origin:?}"
+        );
+        // Near the exact touch: 1.3 + 2 (t + 1/60) - 4.9 t^2 = 0.2 (the chords run under the
+        // parabola, so a little before it).
+        let (b, c) = (-2.0, -(1.1 + 2.0 / 60.0));
+        let time = (-b + sqrtf(b * b - 4.0 * 4.9 * c)) / (2.0 * 4.9);
+        let z = 2.0 * (time + 1.0 / 60.0);
+        assert!((ahead.point.z - z).abs() < 0.04, "{ahead:?} against {z}");
     }
 
     #[test]
